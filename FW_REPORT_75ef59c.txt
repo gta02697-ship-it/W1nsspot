@@ -1,0 +1,125 @@
+Отчет по прошивкам (commit: 75ef59c9bb8920263b7dd59be8af6693caa6ebe8)
+Репозиторий: W1nsspot
+
+1) Какие env есть (platformio.ini)
+- default_envs = m5stick
+
+- env:m5stick
+  - platform: espressif32@6.13.0
+  - framework: arduino
+  - board: esp32dev
+  - board_build.flash_size = 8MB
+  - build_src_filter = +<main.cpp>
+  - Итог: собирается только src/main.cpp
+
+- env:devkit
+  - platform: espressif32@6.13.0
+  - framework: arduino
+  - board: esp32dev
+  - board_build.flash_size = 4MB
+  - build_src_filter = +<devkit.cpp>
+  - board_build.filesystem = littlefs
+  - board_build.partitions = huge_app.csv
+  - Итог: собирается только src/devkit.cpp + образ FS (LittleFS)
+
+2) Партиции (custom_partitions.csv в commit)
+Содержит:
+- nvs
+- otadata
+- app0 (ota_0)
+- spiffs data spiffs 0x110000 0x2F0000
+В коде devkit используется LittleFS. В repo указаны партиции файловой системы через huge_app.csv (в platformio.ini).
+=> Возможна несостыковка: файл custom_partitions.csv говорит spiffs, но build для devkit задаёт littlefs.
+
+3) M5Stick (env:m5stick) — что делает src/main.cpp
+Функциональность: captive portal (AP + DNS перехват + HTTP redirect)
+
+- Подключение/режим:
+  - WiFi.mode(WIFI_AP)
+  - AP IP: 192.168.4.2 (apIP(192,168,4,1) в коде, но softAP на практике настраивается через softAPConfig(apIP,...)
+- Создание точки доступа:
+  - WiFi.softAP("༺✧₭Øⳑ⋮ⱱⱥ₦✧༻", "")
+  - Логи в Serial: запуск портала и шлюза
+- DNS перехват:
+  - DNSServer dnsServer
+  - dnsServer.start(53, "*", apIP)
+- HTTP:
+  - WebServer server(80)
+  - server.onNotFound(...) делает редирект:
+    - Location: http://192.168.4.2/
+    - статус 302
+- loop():
+  - dnsServer.processNextRequest()
+  - server.handleClient()
+
+Итого на устройстве M5:
+- Устройство раздаёт Wi‑Fi как точка доступа
+- Перехватывает запросы браузера через DNS
+- Редиректит на нужную страницу (которая должна быть раздаваемой вторым устройством по 192.168.4.2)
+
+4) Devkit (env:devkit) — что делает src/devkit.cpp (FW + LittleFS)
+Функциональность: web-server + раздача файлов из LittleFS + чат API в RAM
+
+- Инициализация:
+  - Serial.begin(115200)
+  - LittleFS.begin(true) (с форматированием при необходимости)
+- Wi‑Fi:
+  - WiFi.begin(ssid)
+  - ждет WL_CONNECTED, печатает точки
+  - логирует IP: WiFi.localIP()
+  - SSID зашит в коде (спецсимволы)
+- HTTP сервер:
+  - WebServer server(80)
+
+- Эндпоинты:
+  1) GET /
+     - открывает LittleFS.open("/index.html","r")
+     - streamFile(file, "text/html")
+  2) server.onNotFound(...)
+     - path = server.uri()
+     - если путь "/" -> "/index.html"
+     - если файла нет в LittleFS => 404
+     - если есть:
+       - .html => text/html
+       - .png  => image/png
+       - .ttf  => font/ttf
+       - иначе default text/plain (в коде type = "text/plain")
+       - streamFile(file, type)
+
+  3) GET /send?name=...&text=...
+     - name = server.arg("name")
+     - text = server.arg("text")
+     - если оба не пустые:
+       - если messageCount >= 50:
+         - сдвиг массива (удаление самых старых) и messageCount=49
+       - id = String(millis())
+       - messages[messageCount] = {id, name, text}
+       - messageCount++
+     - отвечает: 200 text/plain "OK"
+
+  4) GET /get_messages
+     - формирует JSON:
+       [{"id":..., "name":"...", "text":"..."}, ...]
+     - отвечает 200 application/json
+
+- loop():
+  - server.handleClient()
+
+- Хранилище:
+  - чат хранится в массиве messages[50] в ОЗУ
+  - LittleFS используется только для веб-контента (data/*) и файлов UI
+
+5) Какие FS ассеты лежат в репозитории (в commit)
+В commit присутствуют файлы:
+- data/index.html, data/view.html, data/admin.css, data/admin.js, ...
+- data/*.png (картинки)
+- data/Minecraftia-Regular.ttf
+- data/*.mp4 (например error.mp4)
+=> Их раздаёт devkit через LittleFS:
+   /index.html, /view.html и т.д. (и по NotFound — любые файлы)
+
+6) Как работает сценарий вместе (по смыслу связки)
+- M5Stick: поднимает AP + captive portal и редиректит на страницу по 192.168.4.2/
+- Devkit: по тому адресу (если он доступен по сети) раздаёт эту страницу из LittleFS
+  и обслуживает API /send и /get_messages.
+
